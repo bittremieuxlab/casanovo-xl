@@ -376,3 +376,95 @@ def mean_token_loss(
     if total_tokens == 0:
         return None
     return losses.sum() / total_tokens
+
+
+def chain_start_mask(
+    tokens: torch.Tensor,
+    final_pos: torch.Tensor,
+    separator: int | None,
+    reverse: bool,
+) -> torch.Tensor:
+    """Where in each beam an N-terminal modification may sit.
+
+    A chain's N-terminus is emitted first by an unreversed tokenizer and
+    last by a reversed one, so the valid positions are the beam's first
+    token and the token after a separator, or its last token and the
+    token before a separator.
+
+    Parameters
+    ----------
+    tokens : torch.Tensor of shape (n_beams, max_length)
+        The predicted tokens, zero-padded beyond the current step.
+    final_pos : torch.Tensor of shape (n_beams,)
+        The position of each beam's last residue, before any stop token.
+    separator : int or None
+        The separator's vocabulary index, or ``None`` when the
+        vocabulary has none.
+    reverse : bool
+        Whether the tokenizer emits each chain C-terminus first.
+
+    Returns
+    -------
+    torch.Tensor of shape (n_beams, max_length)
+        A boolean mask, true where a chain's N-terminus is.
+    """
+    positions = torch.arange(tokens.shape[1], device=tokens.device)
+    if reverse:
+        is_start = positions == final_pos.unsqueeze(1)
+    else:
+        is_start = (positions == 0).expand_as(tokens).clone()
+    if separator is not None:
+        is_separator = tokens == separator
+        if reverse:
+            is_start[:, :-1] |= is_separator[:, 1:]
+        else:
+            is_start[:, 1:] |= is_separator[:, :-1]
+    return is_start
+
+
+def malformed_pairs(
+    tokens: torch.Tensor,
+    separator: int | None,
+    is_residue: torch.Tensor,
+    finished: torch.Tensor,
+) -> torch.Tensor:
+    """Which beams can no longer be read back as a peptide pair.
+
+    A beam is malformed once it holds a second separator, once the
+    separator follows a chain without residues, or when it finishes
+    with no residues after the separator. ``XLPeptideTokenizer.split``
+    rejects each of these.
+
+    Parameters
+    ----------
+    tokens : torch.Tensor of shape (n_beams, max_length)
+        The predicted tokens, zero-padded beyond the current step.
+    separator : int or None
+        The separator's vocabulary index, or ``None`` when the
+        vocabulary has none.
+    is_residue : torch.Tensor of shape (n_beams, max_length)
+        True for an amino acid token: not padding, stop, separator or
+        N-terminal modification.
+    finished : torch.Tensor of shape (n_beams,)
+        True for a beam that has just emitted the stop token.
+
+    Returns
+    -------
+    torch.Tensor of shape (n_beams,)
+        A boolean mask, true for a beam to discard.
+    """
+    if separator is None:
+        return torch.zeros(len(tokens), dtype=torch.bool, device=tokens.device)
+    is_separator = tokens == separator
+    has_separator = is_separator.any(dim=1)
+    # The residues before a position, which for the first separator
+    # are the residues of the first chain.
+    residues_before = is_residue.cumsum(dim=1) - is_residue.long()
+    first_separator = is_separator.long().argmax(dim=1, keepdim=True)
+    first_chain = residues_before.gather(1, first_separator).squeeze(1)
+    second_chain = is_residue.sum(dim=1) - first_chain
+    return has_separator & (
+        (is_separator.sum(dim=1) > 1)
+        | (first_chain == 0)
+        | (finished & (second_chain == 0))
+    )

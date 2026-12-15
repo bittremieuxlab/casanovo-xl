@@ -399,7 +399,9 @@ class Spec2Pep(pl.LightningModule):
 
         Beams are finished by predicting the stop token or because they
         were terminated due to violating minimum peptide length or
-        invalid N-terminal modification placement.
+        invalid N-terminal modification placement. A cross-linked beam
+        is also discarded when it cannot be split into two non-empty
+        chains.
 
         Parameters
         ----------
@@ -440,37 +442,26 @@ class Spec2Pep(pl.LightningModule):
         )
         discarded_beams[current_tokens == 0] = True
 
-        # Discard beams with invalid modification combinations. At step 0 the
-        # single token is at the position where an N-terminal modification is
-        # allowed under either token order, so the check starts at step 1.
-        if step > 0:
-            final_pos = torch.full((batch_size,), step, device=device)
-            final_pos[ends_stop_token] = step - 1
+        final_pos = torch.full((batch_size,), step, device=device)
+        final_pos[ends_stop_token] = step - 1
 
-            # Vectorized check for multiple N-terminal modifications
-            token_is_nterm = torch.isin(tokens, nterm_idx)
-            num_modifications = token_is_nterm.sum(dim=1)
-            has_n_term = num_modifications > 0
+        # Discard beams with an N-terminal modification anywhere but at the
+        # start of a chain. Each chain has one start, so this also catches
+        # two modifications on one chain.
+        token_is_nterm = torch.isin(tokens, nterm_idx)
+        chain_start = crosslink.chain_start_mask(
+            tokens, final_pos, self.separator_idx, self.tokenizer.reverse
+        )
+        discarded_beams |= (token_is_nterm & ~chain_start).any(dim=1)
 
-            # We only need to this check if there are any n-term mods
-            if torch.any(has_n_term).item():
-                # Catch multiple modifications, pretty straightforward
-                multiple_mods = num_modifications[has_n_term] > 1
-
-                # Vectorized check for internal N-terminal modifications.
-                # This will fail to catch internal modifications in some cases
-                # where there are multiple mods, but these are already discarded
-                # by the previous check.
-                # A reversed tokenizer emits the C-terminus first, so a valid
-                # N-terminal modification is the *last* token generated; an
-                # unreversed tokenizer emits it first.
-                n_terminal_pos = (
-                    final_pos[has_n_term] if self.tokenizer.reverse else 0
-                )
-                internal_mods = ~token_is_nterm[has_n_term, n_terminal_pos]
-
-                # Only discard beams we have actually checked
-                discarded_beams[has_n_term] |= multiple_mods | internal_mods
+        # Discard cross-linked beams that cannot be split into two chains.
+        is_residue = (tokens != 0) & (tokens != self.stop_token)
+        is_residue &= ~token_is_nterm
+        if self.separator_idx is not None:
+            is_residue &= tokens != self.separator_idx
+        discarded_beams |= crosslink.malformed_pairs(
+            tokens, self.separator_idx, is_residue, ends_stop_token
+        )
 
         # Calculate peptide lengths, and adjust for stop tokens
         peptide_lens = torch.full((batch_size,), step + 1, device=device)

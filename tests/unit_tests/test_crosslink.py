@@ -322,3 +322,57 @@ def test_crosslinked_mask_without_separator():
     tokens = tokenizer.tokenize(["PEPTIDE"], add_stop=True)
 
     assert not crosslinked_mask(tokens, separator_index(tokenizer)).any()
+
+
+def _finish(reverse, emitted):
+    """Run `_finish_beams` on one beam given in emission order."""
+    tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
+    model = Spec2Pep(n_beams=1, tokenizer=tokenizer, min_peptide_len=2)
+    index = {**tokenizer.index, "$": tokenizer.stop_int}
+    tokens = torch.zeros(1, model.max_peptide_len + 1, dtype=torch.int64)
+    tokens[0, : len(emitted)] = torch.tensor([index[t] for t in emitted])
+    finished, discarded = model._finish_beams(tokens, len(emitted) - 1)
+    return tokenizer, tokens, finished[0].item(), discarded[0].item()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_beam_with_n_term_mod_on_each_chain_kept(reverse):
+    sequence = "[Acetyl]-PEK[Xlink:DSSO]R_[Acetyl]-GK[Xlink:DSSO]R"
+    tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
+    emitted = tokenizer.split(sequence) + ["$"]
+
+    tokenizer, tokens, finished, discarded = _finish(reverse, emitted)
+
+    assert finished and not discarded
+    assert tokenizer.detokenize(tokens) == [sequence]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize(
+    "emitted",
+    [
+        ["P", "E", "_", "G", "[Acetyl]-", "K", "R"],
+        ["P", "E", "_", "G", "K", "_", "R"],
+        ["_", "P", "E"],
+        ["P", "E", "_", "$"],
+        ["[Acetyl]-", "_", "P", "E", "$"],
+    ],
+    ids=[
+        "mod-inside-chain",
+        "two-separators",
+        "separator-first",
+        "empty-second-chain",
+        "mod-only-chain",
+    ],
+)
+def test_malformed_beam_discarded(reverse, emitted):
+    _, _, _, discarded = _finish(reverse, emitted)
+
+    assert discarded
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_unfinished_second_chain_kept(reverse):
+    _, _, finished, discarded = _finish(reverse, ["P", "E", "_"])
+
+    assert not finished and not discarded
