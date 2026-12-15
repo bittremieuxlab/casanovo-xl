@@ -30,11 +30,21 @@ from casanovo.denovo.model_runner import ModelRunner
 
 RESIDUES = {"K[Xlink:DSSO]": 207.096845, "[Acetyl]-": 42.010565}
 XL_SEQUENCE = "PEK[Xlink:DSSO]R_GK[Xlink:DSSO]R"
+# P E K[Xlink:DSSO] R _ G K[Xlink:DSSO] R
+XL_SEQUENCE_TOKENS = 8
 
 
 @pytest.fixture
 def tokenizer():
     return XLPeptideTokenizer(residues=RESIDUES, reverse=True)
+
+
+@pytest.fixture
+def two_linker_tokenizer():
+    """A tokenizer that can spell a cross-link with either linker."""
+    return XLPeptideTokenizer(
+        residues={**RESIDUES, "K[Xlink:BuUrBu]": 226.137359}, reverse=True
+    )
 
 
 def test_linear_target_tokenizes_as_before(tokenizer):
@@ -417,18 +427,16 @@ def test_crosslink_matches_itself(tokenizer):
     assert n_aa_true == n_aa_pred == 8
 
 
-def test_wrong_linker_scores_as_wrong():
+def test_wrong_linker_scores_as_wrong(two_linker_tokenizer):
     """Predicting the wrong cross-linker is wrong at both linked sites."""
-    tokenizer = XLPeptideTokenizer(
-        residues={**RESIDUES, "K[Xlink:BuUrBu]": 226.137359}, reverse=True
-    )
-    truth = tokenize_predictions(tokenizer, [XL_SEQUENCE])
+    truth = tokenize_predictions(two_linker_tokenizer, [XL_SEQUENCE])
     predicted = tokenize_predictions(
-        tokenizer, [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")]
+        two_linker_tokenizer,
+        [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")],
     )
 
     aa_matches, _, n_aa_pred = evaluate.aa_match_batch(
-        truth, predicted, tokenizer.residues
+        truth, predicted, two_linker_tokenizer.residues
     )
 
     assert not aa_matches[0][1]
@@ -590,3 +598,107 @@ def test_sequencing_metrics_accept_either_chain_order(tokenizer, tiny_config):
     assert logged[-3][1] == pytest.approx(100)  # Peptide precision.
     # The linear and the cross-linked spectra are reported separately.
     assert [args[1] for args in logged[-2:]] == ["Linear", "Cross-linked"]
+
+
+# How a cross-link is scored, by example.
+#
+# The target below is eight tokens long, the separator included:
+#
+#     P  E  K[Xlink:DSSO]  R  _  G  K[Xlink:DSSO]  R
+#
+# Tokens are paired by mass, from both ends, so a prediction that is a
+# token longer or shorter than the target leaves a position unpaired.
+# Amino acid precision is the matched tokens over the *predicted* ones
+# and recall is over the target's eight; peptide precision counts only
+# pairs that match everywhere.
+@pytest.mark.parametrize(
+    "prediction, matched, predicted, pep_match",
+    [
+        pytest.param(XL_SEQUENCE, 8, 8, True, id="exact"),
+        # The chains have no order, so naming them the other way round
+        # is just as correct.
+        pytest.param(SWAPPED_XL_SEQUENCE, 8, 8, True, id="chains-swapped"),
+        # G -> A in the second chain: that token, and only it, is lost.
+        pytest.param(
+            "PEK[Xlink:DSSO]R_AK[Xlink:DSSO]R", 7, 8, False, id="one-residue"
+        ),
+        # A DSBU-linked lysine carries 19.04 Da more than a DSSO-linked
+        # one, half the bridge each. Both linked lysines are wrong, and
+        # the extra mass holds the running sums apart until the final
+        # R, so five of the eight tokens are lost.
+        pytest.param(
+            "PEK[Xlink:BuUrBu]R_GK[Xlink:BuUrBu]R",
+            3,
+            8,
+            False,
+            id="wrong-linker",
+        ),
+        # The G moves to the first chain: the separator and the residue
+        # trade places, which costs one position.
+        pytest.param(
+            "PEK[Xlink:DSSO]RG_K[Xlink:DSSO]R", 7, 8, False, id="link-site"
+        ),
+        # No separator at all: one long chain of seven tokens. Every
+        # token it does predict is right, so precision stays at 7/7
+        # while recall drops; only peptide precision sees the loss.
+        pytest.param(
+            "PEK[Xlink:DSSO]RGK[Xlink:DSSO]R", 7, 7, False, id="no-separator"
+        ),
+        # The second chain loses its G, with the same effect.
+        pytest.param(
+            "PEK[Xlink:DSSO]R_K[Xlink:DSSO]R", 7, 7, False, id="truncated"
+        ),
+        # Beam search returned nothing: nothing matches and nothing is
+        # predicted, so only recall and peptide precision are affected.
+        pytest.param(None, 0, 0, False, id="no-prediction"),
+    ],
+)
+def test_crosslink_scoring_by_example(
+    two_linker_tokenizer, prediction, matched, predicted, pep_match
+):
+    """Score one cross-linked spectrum, counting tokens by hand."""
+    overall, linear, crosslinked = match_metrics(
+        tokenize_predictions(two_linker_tokenizer, [XL_SEQUENCE]),
+        tokenize_predictions(two_linker_tokenizer, [prediction]),
+        two_linker_tokenizer.residues,
+        two_linker_tokenizer.separator_token,
+    )
+    aa_precision, aa_recall, pep_precision, n_spectra = overall
+
+    assert aa_precision == pytest.approx(
+        matched / predicted if predicted else 0
+    )
+    assert aa_recall == pytest.approx(matched / XL_SEQUENCE_TOKENS)
+    assert pep_precision == pytest.approx(1.0 if pep_match else 0.0)
+    assert (n_spectra, linear, crosslinked) == (1, None, overall)
+
+
+def test_precision_pools_tokens_over_the_batch(two_linker_tokenizer):
+    """Precision counts tokens over the batch, not spectra.
+
+    Four copies of the same target, predicted exactly, with the wrong
+    linker, without the separator, and not at all. The matched tokens
+    are 8 + 3 + 7 + 0 of the 8 + 8 + 7 + 0 predicted, and one of the
+    four pairs is right.
+    """
+    predictions = [
+        XL_SEQUENCE,
+        "PEK[Xlink:BuUrBu]R_GK[Xlink:BuUrBu]R",
+        "PEK[Xlink:DSSO]RGK[Xlink:DSSO]R",
+        None,
+    ]
+
+    overall, _, crosslinked = match_metrics(
+        tokenize_predictions(two_linker_tokenizer, [XL_SEQUENCE] * 4),
+        tokenize_predictions(two_linker_tokenizer, predictions),
+        two_linker_tokenizer.residues,
+        two_linker_tokenizer.separator_token,
+    )
+    aa_precision, aa_recall, pep_precision, n_spectra = overall
+
+    assert aa_precision == pytest.approx(18 / 23)
+    assert aa_recall == pytest.approx(18 / (4 * XL_SEQUENCE_TOKENS))
+    assert pep_precision == pytest.approx(1 / 4)
+    assert (n_spectra, crosslinked) == (4, overall)
+    # Averaging the four spectra's own precisions would give 0.59.
+    assert aa_precision != pytest.approx((1 + 3 / 8 + 1 + 0) / 4)
