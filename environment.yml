@@ -1,0 +1,11 @@
+# Development environment. Dependencies are declared in pyproject.toml;
+# this file only fixes the Python version and installs the package.
+name: casanovo_xl_env
+channels:
+  - conda-forge
+dependencies:
+  # The version tested in CI.
+  - python=3.10
+  - pip
+  - pip:
+      - -e .[dev]
