@@ -491,6 +491,43 @@ def malformed_pairs(
     )
 
 
+def tokenize_predictions(
+    tokenizer: PeptideTokenizer, peptides: list[str | None]
+) -> list[list[str] | None]:
+    """Split predicted peptide sequences into their tokens.
+
+    Passing strings to the evaluation functions instead would split
+    them on capital letters, which breaks modification names and the
+    chain separator apart.
+
+    Parameters
+    ----------
+    tokenizer : PeptideTokenizer
+        The tokenizer whose vocabulary the sequences are written in.
+    peptides : list[str or None]
+        The predicted peptide sequences, with ``None`` for a spectrum
+        without a prediction.
+
+    Returns
+    -------
+    list[list[str] or None]
+        The tokens of each peptide, in sequence order, with ``None``
+        kept in place so predictions stay aligned with the spectra.
+    """
+    predicted = [peptide for peptide in peptides if peptide is not None]
+    if not predicted:
+        return list(peptides)
+    # Detokenizing the tokenized sequences, rather than reversing the
+    # tokens of a reversed tokenizer, keeps the two chains of a
+    # cross-link in the order they were predicted in.
+    tokenized = iter(
+        tokenizer.detokenize(tokenizer.tokenize(predicted), join=False)
+    )
+    return [
+        None if peptide is None else next(tokenized) for peptide in peptides
+    ]
+
+
 def swap_chain_tokens(
     tokens: list[str] | None, separator: str | None
 ) -> list[str] | None:

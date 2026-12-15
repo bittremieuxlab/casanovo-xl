@@ -2,6 +2,7 @@
 
 import unittest.mock
 
+import numpy as np
 import pyarrow as pa
 import pytest
 import torch
@@ -9,6 +10,8 @@ from depthcharge.constants import H2O, PROTON
 from depthcharge.data import CustomField
 from depthcharge.tokenizers import PeptideTokenizer
 
+from casanovo.config import Config
+from casanovo.data.psm import PepSpecMatch
 from casanovo.denovo import evaluate
 from casanovo.denovo.crosslink import (
     SWAPPED_ANNOTATIONS,
@@ -18,10 +21,12 @@ from casanovo.denovo.crosslink import (
     crosslinked_mask,
     mean_token_loss,
     match_metrics,
+    tokenize_predictions,
     separator_index,
     sequence_losses,
 )
 from casanovo.denovo.model import Spec2Pep
+from casanovo.denovo.model_runner import ModelRunner
 
 RESIDUES = {"K[Xlink:DSSO]": 207.096845, "[Acetyl]-": 42.010565}
 XL_SEQUENCE = "PEK[Xlink:DSSO]R_GK[Xlink:DSSO]R"
@@ -386,9 +391,7 @@ def test_unfinished_second_chain_kept(reverse):
 def test_predictions_tokenized_in_sequence_order(reverse):
     """Predicted sequences become tokens, aligned with the spectra."""
     tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
-    model = Spec2Pep(tokenizer=tokenizer)
-
-    tokenized = model._tokenize_predictions([XL_SEQUENCE, None, "PEK"])
+    tokenized = tokenize_predictions(tokenizer, [XL_SEQUENCE, None, "PEK"])
 
     assert tokenized == [
         ["P", "E", "K[Xlink:DSSO]", "R", "_", "G", "K[Xlink:DSSO]", "R"],
@@ -404,8 +407,7 @@ def test_crosslink_matches_itself(tokenizer):
     breaks the linker name into letters, which counts a pair of six
     residues as seventeen amino acids.
     """
-    model = Spec2Pep(tokenizer=tokenizer)
-    tokens = model._tokenize_predictions([XL_SEQUENCE])
+    tokens = tokenize_predictions(tokenizer, [XL_SEQUENCE])
 
     aa_matches, n_aa_true, n_aa_pred = evaluate.aa_match_batch(
         tokens, tokens, tokenizer.residues
@@ -420,10 +422,9 @@ def test_wrong_linker_scores_as_wrong():
     tokenizer = XLPeptideTokenizer(
         residues={**RESIDUES, "K[Xlink:BuUrBu]": 226.137359}, reverse=True
     )
-    model = Spec2Pep(tokenizer=tokenizer)
-    truth = model._tokenize_predictions([XL_SEQUENCE])
-    predicted = model._tokenize_predictions(
-        [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")]
+    truth = tokenize_predictions(tokenizer, [XL_SEQUENCE])
+    predicted = tokenize_predictions(
+        tokenizer, [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")]
     )
 
     aa_matches, _, n_aa_pred = evaluate.aa_match_batch(
@@ -441,7 +442,7 @@ SWAPPED_XL_SEQUENCE = "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R"
 
 def _tokens(tokenizer, sequences):
     """Tokenize sequences the way validation_step does."""
-    return Spec2Pep(tokenizer=tokenizer)._tokenize_predictions(sequences)
+    return tokenize_predictions(tokenizer, sequences)
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -538,3 +539,54 @@ def test_validation_step_logs_split_precision(tokenizer):
         "aa_precision_linear",
         "aa_precision_xl",
     } <= logged
+
+
+def test_sequencing_metrics_accept_either_chain_order(tokenizer, tiny_config):
+    """``casanovo sequence -e`` scores a pair in either chain order."""
+
+    def mock_psm(sequence, index):
+        return PepSpecMatch(
+            sequence=sequence,
+            spectrum_id=("foo", f"index={index}"),
+            peptide_score=np.nan,
+            charge=-1,
+            calc_mz=np.nan,
+            exp_mz=np.nan,
+            aa_scores=[],
+        )
+
+    # The first pair is predicted in the annotated chain order, the
+    # second in the opposite one; both are correct.
+    true_psms = [
+        mock_psm(XL_SEQUENCE, 0),
+        mock_psm(XL_SEQUENCE, 1),
+        mock_psm("PEPK", 2),
+    ]
+    with unittest.mock.patch(
+        "casanovo.denovo.model_runner.logger"
+    ) as mock_logger:
+        with ModelRunner(Config(tiny_config)) as runner:
+            runner.writer = unittest.mock.MagicMock()
+            runner.model = unittest.mock.MagicMock()
+            runner.tokenizer = tokenizer
+            runner.writer.psms = [
+                mock_psm(XL_SEQUENCE, 0),
+                mock_psm(SWAPPED_XL_SEQUENCE, 1),
+                mock_psm("PEPK", 2),
+            ]
+            runner.log_metrics(
+                [
+                    {
+                        "peak_file": [psm.spectrum_id[0] for psm in true_psms],
+                        "scan_id": [psm.spectrum_id[1] for psm in true_psms],
+                        "seq": tokenizer.tokenize(
+                            [psm.sequence for psm in true_psms]
+                        ),
+                    }
+                ]
+            )
+
+    logged = [call[0] for call in mock_logger.info.call_args_list]
+    assert logged[-3][1] == pytest.approx(100)  # Peptide precision.
+    # The linear and the cross-linked spectra are reported separately.
+    assert [args[1] for args in logged[-2:]] == ["Linear", "Cross-linked"]

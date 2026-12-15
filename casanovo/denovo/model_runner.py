@@ -20,9 +20,9 @@ from torch.utils.data import DataLoader
 from .. import utils
 from ..config import Config
 from ..data import db_utils, ms_io
+from ..denovo import crosslink
 from ..denovo.crosslink import MskbXLPeptideTokenizer, XLPeptideTokenizer
 from ..denovo.dataloaders import DeNovoDataModule
-from ..denovo.evaluate import aa_match_batch, aa_match_metrics
 from ..denovo.model import DbSpec2Pep, Spec2Pep
 
 logger = logging.getLogger("casanovo")
@@ -260,20 +260,18 @@ class ModelRunner:
                 if pred_i < len(self.writer.psms) and self.writer.psms[
                     pred_i
                 ].spectrum_id == (peak_file, scan_id):
-                    curr_pred = self.tokenizer.tokenize(
-                        self.writer.psms[pred_i].sequence, to_strings=True
-                    )[0]
-                    if self.tokenizer.reverse:
-                        curr_pred = curr_pred[::-1]
-
-                    pred_seqs.append(curr_pred)
+                    pred_seqs.append(self.writer.psms[pred_i].sequence)
                     pred_i += 1
                 else:
                     pred_seqs.append(None)
 
-        aa_precision, aa_recall, pep_precision = aa_match_metrics(
-            *aa_match_batch(true_seqs, pred_seqs, self.tokenizer.residues)
+        overall, linear, crosslinked = crosslink.match_metrics(
+            true_seqs,
+            crosslink.tokenize_predictions(self.tokenizer, pred_seqs),
+            self.tokenizer.residues,
+            crosslink.separator_token(self.tokenizer),
         )
+        aa_precision, aa_recall, pep_precision, _ = overall
 
         if self.config["top_match"] > 1:
             logger.warning(
@@ -285,6 +283,22 @@ class ModelRunner:
         logger.info("Peptide Precision: %.2f%%", 100 * pep_precision)
         logger.info("Amino Acid Precision: %.2f%%", 100 * aa_precision)
         logger.info("Amino Acid Recall: %.2f%%", 100 * aa_recall)
+        # An aggregate over a mostly linear dataset says little about
+        # the cross-linked spectra, so split the metrics when the data
+        # holds both kinds.
+        if linear is None or crosslinked is None:
+            return
+        for name, group in (("Linear", linear), ("Cross-linked", crosslinked)):
+            group_aa_prec, group_aa_rec, group_pep_prec, n_spectra = group
+            logger.info(
+                "%s (%d spectra) Peptide Precision: %.2f%%, "
+                "Amino Acid Precision: %.2f%%, Amino Acid Recall: %.2f%%",
+                name,
+                n_spectra,
+                100 * group_pep_prec,
+                100 * group_aa_prec,
+                100 * group_aa_rec,
+            )
 
     def predict(
         self,
