@@ -13,7 +13,6 @@ import lightning.pytorch as pl
 import lightning.pytorch.loggers
 import torch
 from depthcharge.tokenizers import PeptideTokenizer
-from depthcharge.tokenizers.peptides import MskbPeptideTokenizer
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.strategies import DDPStrategy
 from torch.utils.data import DataLoader
@@ -21,6 +20,7 @@ from torch.utils.data import DataLoader
 from .. import utils
 from ..config import Config
 from ..data import db_utils, ms_io
+from ..denovo.crosslink import MskbXLPeptideTokenizer, XLPeptideTokenizer
 from ..denovo.dataloaders import DeNovoDataModule
 from ..denovo.evaluate import aa_match_batch, aa_match_metrics
 from ..denovo.model import DbSpec2Pep, Spec2Pep
@@ -439,9 +439,9 @@ class ModelRunner:
     def initialize_tokenizer(self) -> None:
         """Initialize the peptide tokenizer."""
         if self.config.massivekb_tokenizer:
-            tokenizer_clss = MskbPeptideTokenizer
+            tokenizer_clss = MskbXLPeptideTokenizer
         else:
-            tokenizer_clss = PeptideTokenizer
+            tokenizer_clss = XLPeptideTokenizer
 
         self.tokenizer = tokenizer_clss(
             residues=self.config.residues,

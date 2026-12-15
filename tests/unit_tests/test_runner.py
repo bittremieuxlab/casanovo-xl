@@ -11,6 +11,7 @@ import torch
 
 from casanovo.config import Config
 from casanovo.data.psm import PepSpecMatch
+from casanovo.denovo.crosslink import XLPeptideTokenizer
 from casanovo.denovo.model_runner import ModelRunner
 
 
@@ -620,7 +621,7 @@ def test_initialize_tokenizer():
     runner = ModelRunner(config=mock_config)
 
     with unittest.mock.patch(
-        "casanovo.denovo.model_runner.MskbPeptideTokenizer"
+        "casanovo.denovo.model_runner.MskbXLPeptideTokenizer"
     ) as mock_tokenizer_cls:
         mock_tokenizer = unittest.mock.MagicMock()
         mock_tokenizer_cls.return_value = mock_tokenizer
@@ -634,6 +635,20 @@ def test_initialize_tokenizer():
         stop_token="$",
     )
     assert runner.tokenizer is mock_tokenizer
+
+
+def test_initialize_tokenizer_default_is_crosslink():
+    mock_config = unittest.mock.MagicMock()
+    mock_config.massivekb_tokenizer = False
+    mock_config.residues = {"K[Xlink:DSSO]": 207.096845}
+    mock_config.replace_isoleucine_with_leucine = False
+
+    runner = ModelRunner(config=mock_config)
+    runner.initialize_tokenizer()
+
+    # Not isinstance: MskbXLPeptideTokenizer would also satisfy that.
+    assert type(runner.tokenizer) is XLPeptideTokenizer
+    assert runner.tokenizer.reverse
 
 
 def test_validate_vocab_compatibility():

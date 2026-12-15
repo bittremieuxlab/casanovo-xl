@@ -106,7 +106,9 @@ min_intensity: 0.01
 # Max absolute m/z difference allowed when removing the precursor peak.
 remove_precursor_tol: 2.0  # Da
 # Max precursor charge allowed, spectra with larger charge are skipped.
-max_charge: 4
+# Also sizes the decoder's charge embedding: a checkpoint trained with a
+# different value cannot be loaded without remapping.
+max_charge: 6
 
 # MODEL ARCHITECTURE OPTIONS
 # Dimensionality of latent representations, i.e. peak embeddings.
@@ -172,7 +174,9 @@ precision: "32-true"
 
 # Replace I by L in peptide sequences.
 replace_isoleucine_with_leucine: true
-# MassIVE-KB style tokenizer, otherwise ProForma syntax.
+# Also accept MassIVE-KB mass-delta annotations on linear peptides, converting
+# them to ProForma names while parsing. Enable this only for data that still
+# carries mass deltas; cross-linked pairs are ProForma in either setting.
 massivekb_tokenizer: false
 
 # AMINO ACID AND MODIFICATION VOCABULARY
@@ -207,6 +211,9 @@ residues:
   "[Ammonia-loss]-": -17.026549           # Ammonia loss
   "[+25.980265]-": 25.980265              # Carbamylation and ammonia loss
   #"[Carbamyl][Ammonia-loss]-": 25.980265  # Carbamylation and ammonia loss
+  # Cross-linked lysines, each carrying half the linker mass.
+  "K[Xlink:DSSO]": 207.096845     # DSSO: 128.094963 + 158.003765 / 2
+  "K[Xlink:BuUrBu]": 226.137359   # DSBU: 128.094963 + 196.084792 / 2
 
 # When fine-tuning with a vocabulary that extends the checkpoint's, map each
 # new token to an existing token whose weights should be used for initialization.
