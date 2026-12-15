@@ -1,4 +1,4 @@
-"""Tokenization of cross-linked peptide pairs."""
+"""Tokenization, training and scoring of cross-linked peptide pairs."""
 
 from collections.abc import Iterable
 
@@ -9,6 +9,8 @@ from depthcharge.constants import H2O, PROTON
 from depthcharge.data import AnnotatedSpectrumDataset
 from depthcharge.primitives import Peptide
 from depthcharge.tokenizers import PeptideTokenizer
+
+from . import evaluate
 
 
 class XLPeptideTokenizer(PeptideTokenizer):
@@ -301,6 +303,25 @@ def separator_index(tokenizer: PeptideTokenizer) -> int | None:
     return tokenizer.index[tokenizer.separator_token]
 
 
+def separator_token(tokenizer: PeptideTokenizer) -> str | None:
+    """The chain separator of a tokenizer, if it has one.
+
+    Parameters
+    ----------
+    tokenizer : PeptideTokenizer
+        The tokenizer whose vocabulary to look in.
+
+    Returns
+    -------
+    str or None
+        The separator token, or ``None`` for a tokenizer that does not
+        know about cross-links.
+    """
+    if not isinstance(tokenizer, XLPeptideTokenizer):
+        return None
+    return tokenizer.separator_token
+
+
 def crosslinked_mask(
     tokens: torch.Tensor, separator: int | None
 ) -> torch.Tensor:
@@ -467,4 +488,124 @@ def malformed_pairs(
         (is_separator.sum(dim=1) > 1)
         | (first_chain == 0)
         | (finished & (second_chain == 0))
+    )
+
+
+def swap_chain_tokens(
+    tokens: list[str] | None, separator: str | None
+) -> list[str] | None:
+    """Exchange the two chains of a tokenized cross-link.
+
+    Parameters
+    ----------
+    tokens : list[str] or None
+        The tokens of one sequence, in sequence order.
+    separator : str or None
+        The separator token, or ``None`` when the vocabulary has none.
+
+    Returns
+    -------
+    list[str] or None
+        The tokens with their chains exchanged. Tokens without a
+        separator are returned unchanged.
+    """
+    if tokens is None or separator is None or separator not in tokens:
+        return tokens
+    split_at = tokens.index(separator)
+    return tokens[split_at + 1 :] + [separator] + tokens[:split_at]
+
+
+def _is_better(
+    matches: tuple[Iterable[bool], bool], than: tuple[Iterable[bool], bool]
+) -> bool:
+    """Whether one chain order scores better than the other."""
+    if matches[1] != than[1]:
+        return matches[1]
+    return matches[0].sum() > than[0].sum()
+
+
+def _group_metrics(
+    matches: list[tuple[Iterable[bool], bool]],
+    peptides_true: list[list[str] | None],
+    peptides_pred: list[list[str] | None],
+    in_group: list[bool],
+) -> tuple[float, float, float, int] | None:
+    """Score one group of spectra, or ``None`` if the group is empty."""
+    if not any(in_group):
+        return None
+    n_aa = [
+        sum(
+            len(tokens) if tokens is not None else 0
+            for tokens, keep in zip(peptides, in_group)
+            if keep
+        )
+        for peptides in (peptides_true, peptides_pred)
+    ]
+    return (
+        *evaluate.aa_match_metrics(
+            [match for match, keep in zip(matches, in_group) if keep], *n_aa
+        ),
+        sum(in_group),
+    )
+
+
+def match_metrics(
+    peptides_true: list[list[str] | None],
+    peptides_pred: list[list[str] | None],
+    aa_dict: dict[str, float],
+    separator: str | None,
+) -> tuple[tuple[float, float, float, int] | None, ...]:
+    """Score predictions, taking a cross-link in either chain order.
+
+    The two chains of a cross-link have no intrinsic order, so a
+    prediction that names them the other way round is correct. Each
+    cross-linked target is therefore scored against both of its chain
+    orders and the better score is kept, mirroring how the training
+    loss treats the two orders.
+
+    Parameters
+    ----------
+    peptides_true : list[list[str] or None]
+        The tokens of each target sequence, in sequence order.
+    peptides_pred : list[list[str] or None]
+        The tokens predicted for each spectrum, ``None`` where beam
+        search returned nothing.
+    aa_dict : dict[str, float]
+        The mass of each token.
+    separator : str or None
+        The separator token, or ``None`` when the vocabulary has none.
+
+    Returns
+    -------
+    tuple
+        For all spectra, the linear ones and the cross-linked ones:
+        amino acid precision, amino acid recall, peptide precision, and
+        the number of spectra scored. A group without spectra gives
+        ``None``.
+    """
+    matches, *_ = evaluate.aa_match_batch(
+        peptides_true, peptides_pred, aa_dict
+    )
+    is_crosslinked = [
+        tokens is not None and separator is not None and separator in tokens
+        for tokens in peptides_true
+    ]
+    if any(is_crosslinked):
+        swapped = [i for i, is_xl in enumerate(is_crosslinked) if is_xl]
+        swapped_matches, *_ = evaluate.aa_match_batch(
+            [swap_chain_tokens(peptides_true[i], separator) for i in swapped],
+            [peptides_pred[i] for i in swapped],
+            aa_dict,
+        )
+        for i, match in zip(swapped, swapped_matches):
+            if _is_better(match, matches[i]):
+                matches[i] = match
+    groups = (
+        [True] * len(matches),
+        [not is_xl for is_xl in is_crosslinked],
+        is_crosslinked,
+    )
+    return tuple(
+        _group_metrics(matches, peptides_true, peptides_pred, group)
+        for group in groups
     )

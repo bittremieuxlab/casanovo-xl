@@ -18,7 +18,7 @@ from .. import config
 from ..data import ms_io, psm
 from ..data.db_utils import PROTON
 from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
-from . import crosslink, evaluate
+from . import crosslink
 
 logger = logging.getLogger("casanovo")
 
@@ -986,25 +986,35 @@ class Spec2Pep(pl.LightningModule):
                 for spectrum_preds in self.forward(batch)
             ]
         )
-        aa_precision, _, pep_precision = evaluate.aa_match_metrics(
-            *evaluate.aa_match_batch(
-                peptides_true, peptides_pred, self.tokenizer.residues
-            )
+        metrics = crosslink.match_metrics(
+            peptides_true,
+            peptides_pred,
+            self.tokenizer.residues,
+            crosslink.separator_token(self.tokenizer),
         )
 
-        batch_size = len(peptides_true)
         log_args = dict(
             add_dataloader_idx=False,
             on_step=False,
             on_epoch=True,
             sync_dist=True,
         )
-        self.log(
-            "pep_precision", pep_precision, **log_args, batch_size=batch_size
-        )
-        self.log(
-            "aa_precision", aa_precision, **log_args, batch_size=batch_size
-        )
+        for suffix, group in zip(("", "_linear", "_xl"), metrics):
+            if group is None:
+                continue
+            aa_precision, _, pep_precision, n_spectra = group
+            self.log(
+                f"pep_precision{suffix}",
+                pep_precision,
+                **log_args,
+                batch_size=n_spectra,
+            )
+            self.log(
+                f"aa_precision{suffix}",
+                aa_precision,
+                **log_args,
+                batch_size=n_spectra,
+            )
         return loss
 
     def _tokenize_predictions(

@@ -1,5 +1,7 @@
 """Tests for the cross-linked peptide tokenizer."""
 
+import unittest.mock
+
 import pyarrow as pa
 import pytest
 import torch
@@ -15,6 +17,7 @@ from casanovo.denovo.crosslink import (
     XLPeptideTokenizer,
     crosslinked_mask,
     mean_token_loss,
+    match_metrics,
     separator_index,
     sequence_losses,
 )
@@ -431,3 +434,107 @@ def test_wrong_linker_scores_as_wrong():
     # Only the residues before the first linked site still match.
     assert aa_matches[0][0].sum() == 3
     assert n_aa_pred == 8
+
+
+SWAPPED_XL_SEQUENCE = "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R"
+
+
+def _tokens(tokenizer, sequences):
+    """Tokenize sequences the way validation_step does."""
+    return Spec2Pep(tokenizer=tokenizer)._tokenize_predictions(sequences)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_chains_in_either_order_are_correct(reverse):
+    """A pair predicted with its chains the other way round is correct."""
+    tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
+    true = _tokens(tokenizer, [XL_SEQUENCE])
+    predicted = _tokens(tokenizer, [SWAPPED_XL_SEQUENCE])
+
+    # The order the target happens to be annotated in is wrong.
+    matches, _, _ = evaluate.aa_match_batch(true, predicted, RESIDUES)
+    assert not matches[0][1]
+
+    overall, _, _ = match_metrics(
+        true, predicted, tokenizer.residues, tokenizer.separator_token
+    )
+
+    assert overall == pytest.approx((1.0, 1.0, 1.0, 1))
+
+
+def test_linear_scoring_is_unchanged(tokenizer):
+    """A tokenizer's linear predictions score as they do upstream."""
+    true = _tokens(tokenizer, ["PEPK", "PEPK"])
+    predicted = _tokens(tokenizer, ["PEPK", "PEPR"])
+
+    overall, linear, crosslinked = match_metrics(
+        true, predicted, tokenizer.residues, tokenizer.separator_token
+    )
+    expected = evaluate.aa_match_metrics(
+        *evaluate.aa_match_batch(true, predicted, tokenizer.residues)
+    )
+
+    assert overall == pytest.approx((*expected, 2))
+    assert linear == overall
+    assert crosslinked is None
+
+
+def test_missing_prediction_scores_as_wrong(tokenizer):
+    """A spectrum beam search could not sequence counts as incorrect."""
+    true = _tokens(tokenizer, [XL_SEQUENCE, XL_SEQUENCE])
+    predicted = _tokens(tokenizer, [XL_SEQUENCE, None])
+
+    overall, _, crosslinked = match_metrics(
+        true, predicted, tokenizer.residues, tokenizer.separator_token
+    )
+
+    assert overall == crosslinked
+    assert crosslinked == pytest.approx((1.0, 0.5, 0.5, 2))
+
+
+def test_linear_and_crosslinked_scored_separately(tokenizer):
+    """Each group is scored over its own spectra only."""
+    true = _tokens(tokenizer, ["PEPK", XL_SEQUENCE, XL_SEQUENCE])
+    predicted = _tokens(tokenizer, ["PEPK", XL_SEQUENCE, "PEK[Xlink:DSSO]R_R"])
+
+    overall, linear, crosslinked = match_metrics(
+        true, predicted, tokenizer.residues, tokenizer.separator_token
+    )
+
+    assert linear[2] == pytest.approx(1.0) and linear[3] == 1
+    assert crosslinked[2] == pytest.approx(0.5) and crosslinked[3] == 2
+    assert overall[2] == pytest.approx(2 / 3) and overall[3] == 3
+
+
+def test_validation_step_logs_split_precision(tokenizer):
+    """Cross-linked and linear precision are logged separately."""
+    model = Spec2Pep(
+        dim_model=16,
+        n_head=2,
+        dim_feedforward=16,
+        n_layers=1,
+        n_beams=1,
+        tokenizer=tokenizer,
+        calculate_precision=True,
+    )
+    batch = {
+        "mz_array": torch.zeros(2, 5),
+        "intensity_array": torch.zeros(2, 5),
+        "precursor_mz": torch.tensor([235.63410, 235.63410]),
+        "precursor_charge": torch.tensor([2, 2]),
+        "seq": tokenizer.tokenize([XL_SEQUENCE, "PEPK"]),
+    }
+
+    with unittest.mock.patch.object(model, "log") as mock_log:
+        with torch.no_grad():
+            model.validation_step(batch, 0)
+    logged = {call.args[0] for call in mock_log.call_args_list}
+
+    assert {
+        "pep_precision",
+        "pep_precision_linear",
+        "pep_precision_xl",
+        "aa_precision",
+        "aa_precision_linear",
+        "aa_precision_xl",
+    } <= logged
