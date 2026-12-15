@@ -979,12 +979,13 @@ class Spec2Pep(pl.LightningModule):
 
         # Calculate and log amino acid and peptide match evaluation
         # metrics from the predicted peptides (main files only).
-        peptides_true = self.tokenizer.detokenize(batch["seq"])
-        peptides_pred = [
-            pred
-            for spectrum_preds in self.forward(batch)
-            for _, _, pred in spectrum_preds
-        ]
+        peptides_true = self.tokenizer.detokenize(batch["seq"], join=False)
+        peptides_pred = self._tokenize_predictions(
+            [
+                spectrum_preds[0][2] if spectrum_preds else None
+                for spectrum_preds in self.forward(batch)
+            ]
+        )
         aa_precision, _, pep_precision = evaluate.aa_match_metrics(
             *evaluate.aa_match_batch(
                 peptides_true, peptides_pred, self.tokenizer.residues
@@ -1005,6 +1006,44 @@ class Spec2Pep(pl.LightningModule):
             "aa_precision", aa_precision, **log_args, batch_size=batch_size
         )
         return loss
+
+    def _tokenize_predictions(
+        self, peptides: List[Optional[str]]
+    ) -> List[Optional[List[str]]]:
+        """
+        Split predicted peptide sequences into their tokens.
+
+        Passing strings to the evaluation functions instead would split
+        them on capital letters, which breaks modification names and the
+        cross-link chain separator apart.
+
+        Parameters
+        ----------
+        peptides : List[Optional[str]]
+            The predicted peptide sequences, with ``None`` for a
+            spectrum without a prediction.
+
+        Returns
+        -------
+        List[Optional[List[str]]]
+            The tokens of each peptide, in sequence order, with ``None``
+            kept in place so predictions stay aligned with the spectra.
+        """
+        predicted = [peptide for peptide in peptides if peptide is not None]
+        if not predicted:
+            return list(peptides)
+        # Detokenizing the tokenized sequences, rather than calling
+        # ``split``, gives the tokens in sequence order for a reversed
+        # tokenizer as well, matching the detokenized targets.
+        tokenized = iter(
+            self.tokenizer.detokenize(
+                self.tokenizer.tokenize(predicted), join=False
+            )
+        )
+        return [
+            None if peptide is None else next(tokenized)
+            for peptide in peptides
+        ]
 
     def predict_step(
         self, batch: Dict[str, torch.Tensor], *args

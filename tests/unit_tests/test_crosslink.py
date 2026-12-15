@@ -7,6 +7,7 @@ from depthcharge.constants import H2O, PROTON
 from depthcharge.data import CustomField
 from depthcharge.tokenizers import PeptideTokenizer
 
+from casanovo.denovo import evaluate
 from casanovo.denovo.crosslink import (
     SWAPPED_ANNOTATIONS,
     MskbXLPeptideTokenizer,
@@ -376,3 +377,57 @@ def test_unfinished_second_chain_kept(reverse):
     _, _, finished, discarded = _finish(reverse, ["P", "E", "_"])
 
     assert not finished and not discarded
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_predictions_tokenized_in_sequence_order(reverse):
+    """Predicted sequences become tokens, aligned with the spectra."""
+    tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
+    model = Spec2Pep(tokenizer=tokenizer)
+
+    tokenized = model._tokenize_predictions([XL_SEQUENCE, None, "PEK"])
+
+    assert tokenized == [
+        ["P", "E", "K[Xlink:DSSO]", "R", "_", "G", "K[Xlink:DSSO]", "R"],
+        None,
+        ["P", "E", "K"],
+    ]
+
+
+def test_crosslink_matches_itself(tokenizer):
+    """A cross-link scores as correct against itself.
+
+    Each residue counts once: splitting the sequence string instead
+    breaks the linker name into letters, which counts a pair of six
+    residues as seventeen amino acids.
+    """
+    model = Spec2Pep(tokenizer=tokenizer)
+    tokens = model._tokenize_predictions([XL_SEQUENCE])
+
+    aa_matches, n_aa_true, n_aa_pred = evaluate.aa_match_batch(
+        tokens, tokens, tokenizer.residues
+    )
+
+    assert aa_matches[0][1]
+    assert n_aa_true == n_aa_pred == 8
+
+
+def test_wrong_linker_scores_as_wrong():
+    """Predicting the wrong cross-linker is wrong at both linked sites."""
+    tokenizer = XLPeptideTokenizer(
+        residues={**RESIDUES, "K[Xlink:BuUrBu]": 226.137359}, reverse=True
+    )
+    model = Spec2Pep(tokenizer=tokenizer)
+    truth = model._tokenize_predictions([XL_SEQUENCE])
+    predicted = model._tokenize_predictions(
+        [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")]
+    )
+
+    aa_matches, _, n_aa_pred = evaluate.aa_match_batch(
+        truth, predicted, tokenizer.residues
+    )
+
+    assert not aa_matches[0][1]
+    # Only the residues before the first linked site still match.
+    assert aa_matches[0][0].sum() == 3
+    assert n_aa_pred == 8
