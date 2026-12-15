@@ -22,6 +22,8 @@ from depthcharge.tokenizers import PeptideTokenizer
 from torch.utils.data import DataLoader
 from torch.utils.data.datapipes.iter.combinatorics import ShufflerIterDataPipe
 
+from .crosslink import XLAnnotatedSpectrumDataset, XLPeptideTokenizer
+
 logger = logging.getLogger("casanovo")
 
 
@@ -317,7 +319,14 @@ class DeNovoDataModule(pl.LightningDataModule):
         )
 
         if annotated:
-            Dataset, params = AnnotatedSpectrumDataset, anno_dataset_params
+            # Only a cross-link tokenizer can produce the swapped
+            # target that the permutation-invariant loss needs.
+            Dataset = (
+                XLAnnotatedSpectrumDataset
+                if isinstance(self.tokenizer, XLPeptideTokenizer)
+                else AnnotatedSpectrumDataset
+            )
+            params = anno_dataset_params
         else:
             Dataset, params = SpectrumDataset, dataset_params
 

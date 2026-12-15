@@ -2,9 +2,11 @@
 
 from collections.abc import Iterable
 
+import pyarrow as pa
 import torch
 from depthcharge import utils
 from depthcharge.constants import H2O, PROTON
+from depthcharge.data import AnnotatedSpectrumDataset
 from depthcharge.primitives import Peptide
 from depthcharge.tokenizers import PeptideTokenizer
 
@@ -92,6 +94,34 @@ class XLPeptideTokenizer(PeptideTokenizer):
         for chain in chains[1:]:
             tokens += [self.separator_token] + super().split(chain)
         return tokens
+
+    def swap_chains(self, sequence: str) -> str:
+        """Exchange the two chains of a cross-linked sequence.
+
+        Parameters
+        ----------
+        sequence : str
+            One ProForma peptide, or two joined by the separator.
+
+        Returns
+        -------
+        str
+            The sequence with its chains exchanged. A sequence without
+            a separator is returned unchanged.
+
+        Raises
+        ------
+        ValueError
+            If the sequence has more than one separator.
+        """
+        chains = sequence.split(self.separator_token)
+        if len(chains) > 2:
+            raise ValueError(
+                f"Sequence {sequence} contains more than one "
+                f"'{self.separator_token}' separator; a cross-linked "
+                "peptide pair has exactly two chains."
+            )
+        return self.separator_token.join(reversed(chains))
 
     def detokenize(
         self,
@@ -196,3 +226,153 @@ class MskbXLPeptideTokenizer(XLPeptideTokenizer):
     """
 
     _parse_peptide = Peptide.from_massivekb
+
+
+SWAPPED_ANNOTATIONS = "seq_swapped"
+
+
+class XLAnnotatedSpectrumDataset(AnnotatedSpectrumDataset):
+    """An annotated spectrum dataset that also stores the swapped target.
+
+    Besides the tokenized annotation, each batch carries
+    ``seq_swapped``: the same annotation with the two cross-linked
+    chains exchanged. The permutation-invariant loss scores both and
+    keeps the better one. For a linear annotation the swapped target is
+    identical to the original.
+
+    The tokenizer must be an :class:`XLPeptideTokenizer`.
+    """
+
+    def _to_tensor(
+        self,
+        batch: pa.RecordBatch,
+        **ignored: dict,
+    ) -> dict:
+        """Convert a record batch to tensors, adding the swapped target.
+
+        Parameters
+        ----------
+        batch : pyarrow.RecordBatch
+            The batch of data.
+        **ignored : dict
+            Ignored keyword arguments, for compatibility with pylance.
+
+        Returns
+        -------
+        dict
+            The batch of data, with the annotations tokenized under
+            ``annotations`` and their chain-swapped counterparts under
+            ``seq_swapped``.
+        """
+        # Skip AnnotatedSpectrumDataset._to_tensor, which replaces the
+        # annotation strings with tokens before they can be swapped.
+        batch = super(AnnotatedSpectrumDataset, self)._to_tensor(batch)
+        sequences = batch[self.annotations]
+        swapped = [self.tokenizer.swap_chains(seq) for seq in sequences]
+        tokenize_kwargs = dict(
+            add_start=self.tokenizer.start_token is not None,
+            add_stop=self.tokenizer.stop_token is not None,
+        )
+        batch[self.annotations] = self.tokenizer.tokenize(
+            sequences, **tokenize_kwargs
+        )
+        batch[SWAPPED_ANNOTATIONS] = self.tokenizer.tokenize(
+            swapped, **tokenize_kwargs
+        )
+        return batch
+
+
+def separator_index(tokenizer: PeptideTokenizer) -> int | None:
+    """The vocabulary index of the chain separator, if there is one.
+
+    Parameters
+    ----------
+    tokenizer : PeptideTokenizer
+        The tokenizer whose vocabulary to look in.
+
+    Returns
+    -------
+    int or None
+        The index of the separator token, or ``None`` for a tokenizer
+        that does not know about cross-links.
+    """
+    if not isinstance(tokenizer, XLPeptideTokenizer):
+        return None
+    return tokenizer.index[tokenizer.separator_token]
+
+
+def crosslinked_mask(
+    tokens: torch.Tensor, separator: int | None
+) -> torch.Tensor:
+    """Which target sequences hold a chain separator.
+
+    Parameters
+    ----------
+    tokens : torch.Tensor of shape (n_sequences, len_seq)
+        The tokenized targets.
+    separator : int or None
+        The separator's vocabulary index, or ``None`` when the
+        vocabulary has none.
+
+    Returns
+    -------
+    torch.Tensor of shape (n_sequences,)
+        A boolean mask, true for a cross-linked target.
+    """
+    if separator is None:
+        return torch.zeros(len(tokens), dtype=torch.bool, device=tokens.device)
+    return (tokens == separator).any(dim=1)
+
+
+def sequence_losses(
+    loss_fn: torch.nn.Module, scores: torch.Tensor, truth: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum the token losses of each sequence.
+
+    Parameters
+    ----------
+    loss_fn : torch.nn.Module
+        A loss function with ``reduction="none"``, which gives zero for
+        a padded position.
+    scores : torch.Tensor of shape (n_sequences, len_seq, n_tokens)
+        The predicted token scores, already aligned with ``truth``.
+    truth : torch.Tensor of shape (n_sequences, len_seq)
+        The target tokens, zero-padded.
+
+    Returns
+    -------
+    losses : torch.Tensor of shape (n_sequences,)
+        The summed token loss of each sequence.
+    n_tokens : torch.Tensor of shape (n_sequences,)
+        The number of non-padding tokens in each sequence.
+    """
+    token_losses = loss_fn(
+        scores.reshape(-1, scores.shape[-1]), truth.flatten()
+    )
+    return token_losses.view(truth.shape).sum(dim=1), (truth != 0).sum(dim=1)
+
+
+def mean_token_loss(
+    losses: torch.Tensor, n_tokens: torch.Tensor
+) -> torch.Tensor | None:
+    """Average per-sequence losses over their tokens.
+
+    Weighting by token count rather than by sequence keeps the value
+    identical to Casanovo's token-mean cross-entropy.
+
+    Parameters
+    ----------
+    losses : torch.Tensor of shape (n_sequences,)
+        The summed token loss of each sequence.
+    n_tokens : torch.Tensor of shape (n_sequences,)
+        The number of non-padding tokens in each sequence.
+
+    Returns
+    -------
+    torch.Tensor or None
+        The mean loss per token, or ``None`` if there are no tokens.
+    """
+    total_tokens = n_tokens.sum()
+    if total_tokens == 0:
+        return None
+    return losses.sum() / total_tokens

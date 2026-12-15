@@ -18,7 +18,7 @@ from .. import config
 from ..data import ms_io, psm
 from ..data.db_utils import PROTON
 from ..denovo.transformers import PeptideDecoder, SpectrumEncoder
-from . import evaluate
+from . import crosslink, evaluate
 
 logger = logging.getLogger("casanovo")
 
@@ -113,6 +113,7 @@ class Spec2Pep(pl.LightningModule):
         self.save_hyperparameters()
 
         self.tokenizer = tokenizer or PeptideTokenizer()
+        self.separator_idx = crosslink.separator_index(self.tokenizer)
         self.vocab_size = len(self.tokenizer) + 1
         # Build the model.
         self.encoder = SpectrumEncoder(
@@ -133,10 +134,16 @@ class Spec2Pep(pl.LightningModule):
         )
         self.softmax = torch.nn.Softmax(2)
         ignore_index = 0
+        # Per-token values are kept so that the permutation-invariant
+        # loss can reduce them per sequence.
         self.celoss = torch.nn.CrossEntropyLoss(
-            ignore_index=ignore_index, label_smoothing=train_label_smoothing
+            ignore_index=ignore_index,
+            label_smoothing=train_label_smoothing,
+            reduction="none",
         )
-        self.val_celoss = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
+        self.val_celoss = torch.nn.CrossEntropyLoss(
+            ignore_index=ignore_index, reduction="none"
+        )
         # Optimizer settings.
         self.warmup_iters = warmup_iters
         self.cosine_schedule_period_iters = cosine_schedule_period_iters
@@ -804,6 +811,73 @@ class Spec2Pep(pl.LightningModule):
         )
         return scores, tokens
 
+    def _loss_step(
+        self,
+        batch: Dict[str, torch.Tensor],
+        loss_fn: torch.nn.Module,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        Compute the permutation-invariant loss of a batch.
+
+        A cross-linked target is scored in both chain orders and the
+        better one is kept, because the two chains of a pair have no
+        intrinsic order. A linear target is scored once, giving the same
+        value as plain cross-entropy.
+
+        Parameters
+        ----------
+        batch : Dict[str, torch.Tensor]
+            A batch from the SpectrumDataset, with the ``seq`` key
+            holding the peptide sequences and, for a cross-link
+            tokenizer, ``seq_swapped`` holding them with the chains
+            exchanged.
+        loss_fn : torch.nn.Module
+            The token-level loss function, with ``reduction="none"``.
+
+        Returns
+        -------
+        loss : torch.Tensor
+            The mean loss per token over the whole batch.
+        linear_loss : torch.Tensor or None
+            The mean loss per token over the linear targets, or None if
+            the batch holds none.
+        xl_loss : torch.Tensor or None
+            The mean loss per token over the cross-linked targets, or
+            None if the batch holds none.
+        """
+        mzs, ints, precursors, tokens = self._process_batch(batch)
+        memories, mem_masks = self.encoder(mzs, ints)
+        scores = self.decoder(
+            tokens=tokens,
+            memory=memories,
+            memory_key_padding_mask=mem_masks,
+            precursors=precursors,
+        )
+        losses, n_tokens = crosslink.sequence_losses(
+            loss_fn, scores[:, :-1, :], tokens
+        )
+
+        is_xl = crosslink.crosslinked_mask(tokens, self.separator_idx)
+        swapped = batch.get(crosslink.SWAPPED_ANNOTATIONS)
+        if swapped is not None and is_xl.any():
+            swapped = swapped[is_xl]
+            swapped_scores = self.decoder(
+                tokens=swapped,
+                memory=memories[is_xl],
+                memory_key_padding_mask=mem_masks[is_xl],
+                precursors=precursors[is_xl],
+            )
+            swapped_losses, _ = crosslink.sequence_losses(
+                loss_fn, swapped_scores[:, :-1, :], swapped
+            )
+            losses[is_xl] = torch.minimum(losses[is_xl], swapped_losses)
+
+        return (
+            crosslink.mean_token_loss(losses, n_tokens),
+            crosslink.mean_token_loss(losses[~is_xl], n_tokens[~is_xl]),
+            crosslink.mean_token_loss(losses[is_xl], n_tokens[is_xl]),
+        )
+
     def training_step(
         self,
         batch: Dict[str, torch.Tensor],
@@ -826,17 +900,23 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the training step.
         """
-        pred, truth = self._forward_step(batch)
-        pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
-        loss = self.celoss(pred, truth.flatten())
-        self.log(
-            "train_CELoss",
-            loss.detach(),
+        loss, linear_loss, xl_loss = self._loss_step(batch, self.celoss)
+        batch_size = len(batch["seq"])
+        log_kwargs = dict(
             on_step=False,
             on_epoch=True,
             sync_dist=True,
-            batch_size=pred.shape[0],
+            batch_size=batch_size,
         )
+        self.log("train_CELoss", loss.detach(), **log_kwargs)
+        for name, split_loss in (
+            ("linear", linear_loss),
+            ("xl", xl_loss),
+        ):
+            if split_loss is not None:
+                self.log(
+                    f"train_CELoss_{name}", split_loss.detach(), **log_kwargs
+                )
         return loss
 
     def validation_step(
@@ -869,11 +949,9 @@ class Spec2Pep(pl.LightningModule):
         torch.Tensor
             The loss of the validation step.
         """
-        pred, truth = self._forward_step(batch)
-        pred = pred[:, :-1, :].reshape(-1, self.vocab_size)
-        loss = self.val_celoss(pred, truth.flatten())
+        loss, linear_loss, xl_loss = self._loss_step(batch, self.val_celoss)
 
-        batch_size = pred.shape[0]
+        batch_size = len(batch["seq"])
         log_kwargs = dict(
             add_dataloader_idx=False,
             on_step=False,
@@ -894,6 +972,16 @@ class Spec2Pep(pl.LightningModule):
             # Contributes to the aggregate ``valid_CELoss`` monitored by
             # ModelCheckpoint for best-checkpoint selection.
             self.log("valid_CELoss", loss.detach(), **log_kwargs)
+            for name, split_loss in (
+                ("linear", linear_loss),
+                ("xl", xl_loss),
+            ):
+                if split_loss is not None:
+                    self.log(
+                        f"valid_CELoss_{name}",
+                        split_loss.detach(),
+                        **log_kwargs,
+                    )
 
         if not self.calculate_precision or not is_main:
             return loss

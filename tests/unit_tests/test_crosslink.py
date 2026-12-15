@@ -1,14 +1,23 @@
 """Tests for the cross-linked peptide tokenizer."""
 
+import pyarrow as pa
 import pytest
 import torch
 from depthcharge.constants import H2O, PROTON
+from depthcharge.data import CustomField
 from depthcharge.tokenizers import PeptideTokenizer
 
 from casanovo.denovo.crosslink import (
+    SWAPPED_ANNOTATIONS,
     MskbXLPeptideTokenizer,
+    XLAnnotatedSpectrumDataset,
     XLPeptideTokenizer,
+    crosslinked_mask,
+    mean_token_loss,
+    separator_index,
+    sequence_losses,
 )
+from casanovo.denovo.model import Spec2Pep
 
 RESIDUES = {"K[Xlink:DSSO]": 207.096845, "[Acetyl]-": 42.010565}
 XL_SEQUENCE = "PEK[Xlink:DSSO]R_GK[Xlink:DSSO]R"
@@ -130,3 +139,186 @@ def test_caller_residues_not_mutated():
     residues = dict(RESIDUES)
     XLPeptideTokenizer(residues=residues)
     assert residues == RESIDUES
+
+
+def test_swap_chains(tokenizer):
+    assert (
+        tokenizer.swap_chains(XL_SEQUENCE)
+        == "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R"
+    )
+
+
+def test_swap_chains_leaves_linear_unchanged(tokenizer):
+    assert tokenizer.swap_chains("PEPTIDE") == "PEPTIDE"
+
+
+def test_swap_chains_rejects_two_separators(tokenizer):
+    with pytest.raises(ValueError, match="more than one"):
+        tokenizer.swap_chains("PEK_GKR_AAK")
+
+
+def _batch(tokenizer, sequences, n_peaks=5):
+    """A minimal training batch for the given annotations."""
+    torch.manual_seed(0)
+    tokens = tokenizer.tokenize(sequences, add_stop=True)
+    swapped = tokenizer.tokenize(
+        [tokenizer.swap_chains(seq) for seq in sequences], add_stop=True
+    )
+    n_spectra = len(sequences)
+    return {
+        "mz_array": torch.rand(n_spectra, n_peaks) * 1000,
+        "intensity_array": torch.rand(n_spectra, n_peaks),
+        "precursor_mz": torch.full((n_spectra,), 500.0),
+        "precursor_charge": torch.full((n_spectra,), 2),
+        "seq": tokens,
+        SWAPPED_ANNOTATIONS: swapped,
+    }
+
+
+def _model(tokenizer):
+    """A tiny model, small enough to run on the CPU."""
+    torch.manual_seed(0)
+    return Spec2Pep(
+        dim_model=16,
+        n_head=2,
+        dim_feedforward=16,
+        n_layers=1,
+        tokenizer=tokenizer,
+    )
+
+
+def test_dataset_adds_swapped_target(tmp_path, tokenizer):
+    mgf_file = tmp_path / "xl.mgf"
+    sequences = [XL_SEQUENCE, "PEPTIDE"]
+    mgf_file.write_text(
+        "".join(
+            f"BEGIN IONS\nTITLE=spectrum {i}\nPEPMASS=500.0\nCHARGE=2+\n"
+            f"SEQ={sequence}\n100.0 1.0\n200.0 1.0\n300.0 1.0\n"
+            "400.0 1.0\n500.0 1.0\nEND IONS\n"
+            for i, sequence in enumerate(sequences)
+        )
+    )
+
+    dataset = XLAnnotatedSpectrumDataset(
+        spectra=[mgf_file],
+        path=tmp_path / "xl.lance",
+        tokenizer=tokenizer,
+        annotations="seq",
+        batch_size=2,
+        parse_kwargs=dict(
+            custom_fields=[
+                CustomField("seq", lambda x: x["params"]["seq"], pa.string())
+            ]
+        ),
+    )
+    batch = next(iter(dataset))
+
+    assert tokenizer.detokenize(batch["seq"]) == sequences
+    assert tokenizer.detokenize(batch[SWAPPED_ANNOTATIONS]) == [
+        "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R",
+        "PEPTIDE",
+    ]
+
+
+def test_linear_loss_matches_cross_entropy(tokenizer):
+    """Without cross-links the loss is Casanovo's token-mean CE."""
+    model = _model(tokenizer)
+    batch = _batch(tokenizer, ["PEPTIDE", "LESLIEK"])
+
+    loss, linear_loss, xl_loss = model._loss_step(batch, model.val_celoss)
+
+    scores, truth = model._forward_step(batch)
+    expected = torch.nn.CrossEntropyLoss(ignore_index=0)(
+        scores[:, :-1, :].reshape(-1, model.vocab_size), truth.flatten()
+    )
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(linear_loss, expected)
+    assert xl_loss is None
+
+
+def test_loss_invariant_to_chain_order(tokenizer):
+    model = _model(tokenizer)
+    swapped_sequence = tokenizer.swap_chains(XL_SEQUENCE)
+
+    loss, _, xl_loss = model._loss_step(
+        _batch(tokenizer, [XL_SEQUENCE, "PEPTIDE"]), model.val_celoss
+    )
+    swapped_loss, _, swapped_xl_loss = model._loss_step(
+        _batch(tokenizer, [swapped_sequence, "PEPTIDE"]), model.val_celoss
+    )
+
+    torch.testing.assert_close(loss, swapped_loss)
+    torch.testing.assert_close(xl_loss, swapped_xl_loss)
+
+
+def _annotated_losses(model, batch):
+    """Per-sequence losses of a batch, scored in the annotated order."""
+    scores, truth = model._forward_step(batch)
+    return sequence_losses(model.val_celoss, scores[:, :-1, :], truth)
+
+
+def test_crosslinked_loss_takes_the_better_order(tokenizer):
+    """A pair is scored in whichever chain order fits better."""
+    model = _model(tokenizer)
+    sequences = [XL_SEQUENCE, "PEPTIDE"]
+    swapped = [tokenizer.swap_chains(sequence) for sequence in sequences]
+
+    # The same spectra, each scored in one fixed order without the swap.
+    as_annotated, n_tokens = _annotated_losses(
+        model, _batch(tokenizer, sequences)
+    )
+    as_swapped, _ = _annotated_losses(model, _batch(tokenizer, swapped))
+    assert not torch.isclose(as_annotated[0], as_swapped[0]), (
+        "the two chain orders score the same, so this model cannot show "
+        "that the better one is chosen"
+    )
+
+    # Annotate the pair in whichever order the model fits worse, so that
+    # the loss can only reach the better one by scoring both orders.
+    worse = sequences if as_annotated[0] > as_swapped[0] else swapped
+    _, _, xl_loss = model._loss_step(
+        _batch(tokenizer, worse), model.val_celoss
+    )
+
+    torch.testing.assert_close(
+        xl_loss, torch.minimum(as_annotated[0], as_swapped[0]) / n_tokens[0]
+    )
+
+
+def test_mixed_batch_reports_both_splits(tokenizer):
+    model = _model(tokenizer)
+    batch = _batch(tokenizer, [XL_SEQUENCE, "PEPTIDE"])
+
+    _, linear_loss, xl_loss = model._loss_step(batch, model.val_celoss)
+
+    assert linear_loss is not None
+    assert xl_loss is not None
+
+
+def test_loss_without_swapped_targets(tokenizer):
+    """A batch lacking the swapped target is scored as annotated."""
+    model = _model(tokenizer)
+    batch = _batch(tokenizer, [XL_SEQUENCE, "PEPTIDE"])
+    del batch[SWAPPED_ANNOTATIONS]
+
+    loss, _, _ = model._loss_step(batch, model.val_celoss)
+
+    scores, truth = model._forward_step(batch)
+    expected = torch.nn.CrossEntropyLoss(ignore_index=0)(
+        scores[:, :-1, :].reshape(-1, model.vocab_size), truth.flatten()
+    )
+    torch.testing.assert_close(loss, expected)
+
+
+def test_mean_token_loss_of_empty_batch():
+    assert (
+        mean_token_loss(torch.tensor([]), torch.tensor([], dtype=torch.long))
+        is None
+    )
+
+
+def test_crosslinked_mask_without_separator():
+    tokenizer = PeptideTokenizer(residues=RESIDUES)
+    tokens = tokenizer.tokenize(["PEPTIDE"], add_stop=True)
+
+    assert not crosslinked_mask(tokens, separator_index(tokenizer)).any()
