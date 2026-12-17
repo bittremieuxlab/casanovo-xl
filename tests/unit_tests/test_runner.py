@@ -640,7 +640,7 @@ def test_initialize_tokenizer():
 def test_initialize_tokenizer_default_is_crosslink():
     mock_config = unittest.mock.MagicMock()
     mock_config.massivekb_tokenizer = False
-    mock_config.residues = {"K[Xlink:DSSO]": 207.096845}
+    mock_config.residues = {"K[Xlink:DSSO[158]]": 207.096845}
     mock_config.replace_isoleucine_with_leucine = False
 
     runner = ModelRunner(config=mock_config)

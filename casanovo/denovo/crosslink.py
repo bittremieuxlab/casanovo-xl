@@ -17,11 +17,12 @@ class XLPeptideTokenizer(PeptideTokenizer):
     """A tokenizer for linear and cross-linked ProForma peptides.
 
     A cross-linked target is two ProForma chains joined by the
-    separator, e.g. ``PEK[Xlink:DSSO]R_GK[Xlink:DSSO]R``. Each chain is
-    parsed by the inherited ProForma parser, and the separator is a
-    vocabulary token of mass 0. The linker mass is carried by the
-    cross-linked residue tokens, half on each chain. A target without a
-    separator is tokenized exactly as by ``PeptideTokenizer``.
+    separator, e.g. ``PEK[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R``.
+    Each chain is parsed by the inherited ProForma parser, and the
+    separator is a vocabulary token of mass 0. The linker mass is
+    carried by the cross-linked residue tokens, half on each chain. A
+    target without a separator is tokenized exactly as by
+    ``PeptideTokenizer``.
 
     Parameters
     ----------

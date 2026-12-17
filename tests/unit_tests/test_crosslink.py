@@ -11,6 +11,7 @@ from depthcharge.data import CustomField
 from depthcharge.tokenizers import PeptideTokenizer
 
 from casanovo.config import Config
+from casanovo.data import ms_io, psm
 from casanovo.data.psm import PepSpecMatch
 from casanovo.denovo import evaluate
 from casanovo.denovo.crosslink import (
@@ -28,9 +29,9 @@ from casanovo.denovo.crosslink import (
 from casanovo.denovo.model import Spec2Pep
 from casanovo.denovo.model_runner import ModelRunner
 
-RESIDUES = {"K[Xlink:DSSO]": 207.096845, "[Acetyl]-": 42.010565}
-XL_SEQUENCE = "PEK[Xlink:DSSO]R_GK[Xlink:DSSO]R"
-# P E K[Xlink:DSSO] R _ G K[Xlink:DSSO] R
+RESIDUES = {"K[Xlink:DSSO[158]]": 207.096845, "[Acetyl]-": 42.010565}
+XL_SEQUENCE = "PEK[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R"
+# P E K[Xlink:DSSO[158]] R _ G K[Xlink:DSSO[158]] R
 XL_SEQUENCE_TOKENS = 8
 
 
@@ -43,12 +44,12 @@ def tokenizer():
 def two_linker_tokenizer():
     """A tokenizer that can spell a cross-link with either linker."""
     return XLPeptideTokenizer(
-        residues={**RESIDUES, "K[Xlink:BuUrBu]": 226.137359}, reverse=True
+        residues={**RESIDUES, "K[Xlink:BuUrBu[196]]": 226.137359}, reverse=True
     )
 
 
 def test_linear_target_tokenizes_as_before(tokenizer):
-    linear = "[Acetyl]-PEPK[Xlink:DSSO]IDE"
+    linear = "[Acetyl]-PEPK[Xlink:DSSO[158]]IDE"
     reference = PeptideTokenizer(residues=RESIDUES, reverse=True)
 
     expected = reference.tokenize(linear, add_stop=True, to_strings=True)
@@ -60,7 +61,11 @@ def test_linear_target_tokenizes_as_before(tokenizer):
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize(
     "sequence",
-    [XL_SEQUENCE, "[Acetyl]-AK[Xlink:DSSO]C_DEK[Xlink:DSSO]R", "PEPTIDE"],
+    [
+        XL_SEQUENCE,
+        "[Acetyl]-AK[Xlink:DSSO[158]]C_DEK[Xlink:DSSO[158]]R",
+        "PEPTIDE",
+    ],
 )
 def test_round_trip(sequence, reverse):
     tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
@@ -80,7 +85,15 @@ def test_separator_has_zero_mass(tokenizer):
 
 
 def test_cross_linked_mass_adds_two_waters(tokenizer):
-    residues = ["P", "E", "K[Xlink:DSSO]", "R", "G", "K[Xlink:DSSO]", "R"]
+    residues = [
+        "P",
+        "E",
+        "K[Xlink:DSSO[158]]",
+        "R",
+        "G",
+        "K[Xlink:DSSO[158]]",
+        "R",
+    ]
     residue_mass = sum(tokenizer.residues[r] for r in residues)
     expected = (residue_mass + 2 * H2O) / 3 + PROTON
 
@@ -130,12 +143,12 @@ def test_mskb_normalizes_to_proforma(mskb_tokenizer):
 
 
 def test_mskb_tokenizes_cross_linked_pair(mskb_tokenizer):
-    sequence = "SLC+57.021K[Xlink:DSSO]R_GK[Xlink:DSSO]R"
+    sequence = "SLC+57.021K[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R"
 
     tokens = mskb_tokenizer.tokenize(sequence, add_stop=True)
 
     assert mskb_tokenizer.detokenize(tokens) == [
-        "SLC[Carbamidomethyl]K[Xlink:DSSO]R_GK[Xlink:DSSO]R"
+        "SLC[Carbamidomethyl]K[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R"
     ]
 
 
@@ -163,7 +176,7 @@ def test_caller_residues_not_mutated():
 def test_swap_chains(tokenizer):
     assert (
         tokenizer.swap_chains(XL_SEQUENCE)
-        == "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R"
+        == "GK[Xlink:DSSO[158]]R_PEK[Xlink:DSSO[158]]R"
     )
 
 
@@ -234,7 +247,7 @@ def test_dataset_adds_swapped_target(tmp_path, tokenizer):
 
     assert tokenizer.detokenize(batch["seq"]) == sequences
     assert tokenizer.detokenize(batch[SWAPPED_ANNOTATIONS]) == [
-        "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R",
+        "GK[Xlink:DSSO[158]]R_PEK[Xlink:DSSO[158]]R",
         "PEPTIDE",
     ]
 
@@ -356,7 +369,7 @@ def _finish(reverse, emitted):
 
 @pytest.mark.parametrize("reverse", [True, False])
 def test_beam_with_n_term_mod_on_each_chain_kept(reverse):
-    sequence = "[Acetyl]-PEK[Xlink:DSSO]R_[Acetyl]-GK[Xlink:DSSO]R"
+    sequence = "[Acetyl]-PEK[Xlink:DSSO[158]]R_[Acetyl]-GK[Xlink:DSSO[158]]R"
     tokenizer = XLPeptideTokenizer(residues=RESIDUES, reverse=reverse)
     emitted = tokenizer.split(sequence) + ["$"]
 
@@ -404,7 +417,16 @@ def test_predictions_tokenized_in_sequence_order(reverse):
     tokenized = tokenize_predictions(tokenizer, [XL_SEQUENCE, None, "PEK"])
 
     assert tokenized == [
-        ["P", "E", "K[Xlink:DSSO]", "R", "_", "G", "K[Xlink:DSSO]", "R"],
+        [
+            "P",
+            "E",
+            "K[Xlink:DSSO[158]]",
+            "R",
+            "_",
+            "G",
+            "K[Xlink:DSSO[158]]",
+            "R",
+        ],
         None,
         ["P", "E", "K"],
     ]
@@ -432,7 +454,7 @@ def test_wrong_linker_scores_as_wrong(two_linker_tokenizer):
     truth = tokenize_predictions(two_linker_tokenizer, [XL_SEQUENCE])
     predicted = tokenize_predictions(
         two_linker_tokenizer,
-        [XL_SEQUENCE.replace("Xlink:DSSO", "Xlink:BuUrBu")],
+        [XL_SEQUENCE.replace("Xlink:DSSO[158]", "Xlink:BuUrBu[196]")],
     )
 
     aa_matches, _, n_aa_pred = evaluate.aa_match_batch(
@@ -445,7 +467,7 @@ def test_wrong_linker_scores_as_wrong(two_linker_tokenizer):
     assert n_aa_pred == 8
 
 
-SWAPPED_XL_SEQUENCE = "GK[Xlink:DSSO]R_PEK[Xlink:DSSO]R"
+SWAPPED_XL_SEQUENCE = "GK[Xlink:DSSO[158]]R_PEK[Xlink:DSSO[158]]R"
 
 
 def _tokens(tokenizer, sequences):
@@ -504,7 +526,9 @@ def test_missing_prediction_scores_as_wrong(tokenizer):
 def test_linear_and_crosslinked_scored_separately(tokenizer):
     """Each group is scored over its own spectra only."""
     true = _tokens(tokenizer, ["PEPK", XL_SEQUENCE, XL_SEQUENCE])
-    predicted = _tokens(tokenizer, ["PEPK", XL_SEQUENCE, "PEK[Xlink:DSSO]R_R"])
+    predicted = _tokens(
+        tokenizer, ["PEPK", XL_SEQUENCE, "PEK[Xlink:DSSO[158]]R_R"]
+    )
 
     overall, linear, crosslinked = match_metrics(
         true, predicted, tokenizer.residues, tokenizer.separator_token
@@ -604,7 +628,7 @@ def test_sequencing_metrics_accept_either_chain_order(tokenizer, tiny_config):
 #
 # The target below is eight tokens long, the separator included:
 #
-#     P  E  K[Xlink:DSSO]  R  _  G  K[Xlink:DSSO]  R
+#     P  E  K[Xlink:DSSO[158]]  R  _  G  K[Xlink:DSSO[158]]  R
 #
 # Tokens are paired by mass, from both ends, so a prediction that is a
 # token longer or shorter than the target leaves a position unpaired.
@@ -620,14 +644,18 @@ def test_sequencing_metrics_accept_either_chain_order(tokenizer, tiny_config):
         pytest.param(SWAPPED_XL_SEQUENCE, 8, 8, True, id="chains-swapped"),
         # G -> A in the second chain: that token, and only it, is lost.
         pytest.param(
-            "PEK[Xlink:DSSO]R_AK[Xlink:DSSO]R", 7, 8, False, id="one-residue"
+            "PEK[Xlink:DSSO[158]]R_AK[Xlink:DSSO[158]]R",
+            7,
+            8,
+            False,
+            id="one-residue",
         ),
         # A DSBU-linked lysine carries 19.04 Da more than a DSSO-linked
         # one, half the bridge each. Both linked lysines are wrong, and
         # the extra mass holds the running sums apart until the final
         # R, so five of the eight tokens are lost.
         pytest.param(
-            "PEK[Xlink:BuUrBu]R_GK[Xlink:BuUrBu]R",
+            "PEK[Xlink:BuUrBu[196]]R_GK[Xlink:BuUrBu[196]]R",
             3,
             8,
             False,
@@ -636,17 +664,29 @@ def test_sequencing_metrics_accept_either_chain_order(tokenizer, tiny_config):
         # The G moves to the first chain: the separator and the residue
         # trade places, which costs one position.
         pytest.param(
-            "PEK[Xlink:DSSO]RG_K[Xlink:DSSO]R", 7, 8, False, id="link-site"
+            "PEK[Xlink:DSSO[158]]RG_K[Xlink:DSSO[158]]R",
+            7,
+            8,
+            False,
+            id="link-site",
         ),
         # No separator at all: one long chain of seven tokens. Every
         # token it does predict is right, so precision stays at 7/7
         # while recall drops; only peptide precision sees the loss.
         pytest.param(
-            "PEK[Xlink:DSSO]RGK[Xlink:DSSO]R", 7, 7, False, id="no-separator"
+            "PEK[Xlink:DSSO[158]]RGK[Xlink:DSSO[158]]R",
+            7,
+            7,
+            False,
+            id="no-separator",
         ),
         # The second chain loses its G, with the same effect.
         pytest.param(
-            "PEK[Xlink:DSSO]R_K[Xlink:DSSO]R", 7, 7, False, id="truncated"
+            "PEK[Xlink:DSSO[158]]R_K[Xlink:DSSO[158]]R",
+            7,
+            7,
+            False,
+            id="truncated",
         ),
         # Beam search returned nothing: nothing matches and nothing is
         # predicted, so only recall and peptide precision are affected.
@@ -683,8 +723,8 @@ def test_precision_pools_tokens_over_the_batch(two_linker_tokenizer):
     """
     predictions = [
         XL_SEQUENCE,
-        "PEK[Xlink:BuUrBu]R_GK[Xlink:BuUrBu]R",
-        "PEK[Xlink:DSSO]RGK[Xlink:DSSO]R",
+        "PEK[Xlink:BuUrBu[196]]R_GK[Xlink:BuUrBu[196]]R",
+        "PEK[Xlink:DSSO[158]]RGK[Xlink:DSSO[158]]R",
         None,
     ]
 
@@ -702,3 +742,72 @@ def test_precision_pools_tokens_over_the_batch(two_linker_tokenizer):
     assert (n_spectra, crosslinked) == (4, overall)
     # Averaging the four spectra's own precisions would give 0.59.
     assert aa_precision != pytest.approx((1 + 3 / 8 + 1 + 0) / 4)
+
+
+def _psm(sequence):
+    """A PSM with placeholder values for everything but the sequence."""
+    return PepSpecMatch(
+        sequence=sequence,
+        spectrum_id=("test.mgf", "0"),
+        peptide_score=1.0,
+        charge=3,
+        calc_mz=100.0,
+        exp_mz=100.0,
+        aa_scores=[0.5] * 9,
+    )
+
+
+def test_psm_separator_matches_tokenizer():
+    assert psm.CHAIN_SEPARATOR == XLPeptideTokenizer.separator_token
+
+
+def test_psm_pair_aa_sequence_keeps_separator():
+    pair = _psm("PEK[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R")
+    assert pair.aa_sequence == "PEKR_GKR"
+
+
+def test_psm_pair_modification_positions_span_the_separator():
+    pair = _psm("PEK[Xlink:DSSO[158]]R_GK[Xlink:BuUrBu[196]]M[Oxidation]R")
+    assert pair.modifications == (
+        "3-Xlink:DSSO[158] (K):UNIMOD:1896; "
+        "7-Xlink:BuUrBu[196] (K):UNIMOD:1899; "
+        "8-Oxidation (M):UNIMOD:35"
+    )
+
+
+def test_psm_pair_n_terminal_mod_on_second_chain():
+    # Like position 0 for the first chain, the second chain's N-terminus
+    # sits just before its first residue: here the separator, position 5.
+    pair = _psm("PEK[Xlink:DSSO[158]]R_[Acetyl]-GK[Xlink:DSSO[158]]R")
+    assert pair.modifications.split("; ")[1] == "5-Acetyl (N-term):UNIMOD:1"
+
+
+def test_default_crosslink_tokens_resolve_to_unimod():
+    expected = {
+        "K[Xlink:DSSO[158]]": "UNIMOD:1896",
+        "K[Xlink:BuUrBu[196]]": "UNIMOD:1899",
+    }
+    crosslink_tokens = [
+        token for token in Config().residues if "Xlink:" in token
+    ]
+    assert sorted(crosslink_tokens) == sorted(expected)
+    for token, accession in expected.items():
+        modifications = _psm(f"PE{token}R").modifications
+        assert modifications.endswith(f"(K):{accession}")
+
+
+def test_mztab_save_with_crosslinked_pair(tiny_config, tmp_path):
+    file = tmp_path / "test.mztab"
+    writer = ms_io.MztabWriter(file)
+    writer.set_metadata(Config(tiny_config))
+    writer.set_ms_run(["test.mgf"])
+    writer.psms = [_psm("PEK[Xlink:DSSO[158]]R_GK[Xlink:DSSO[158]]R")]
+    writer.save()
+
+    psm_rows = [
+        line.split("\t")
+        for line in file.read_text().splitlines()
+        if line.startswith("PSM\t")
+    ]
+    assert len(psm_rows) == 1
+    assert psm_rows[0][1] == "PEKR_GKR"
