@@ -2349,19 +2349,19 @@ def test_proteoform_caching():
         )
 
         # First access should trigger parse()
-        p1 = pep._proteoform
-        assert p1 is mock_proteoform_1
+        p1 = pep._proteoforms
+        assert p1 == [mock_proteoform_1]
         mock_parse.assert_called_once_with("ACDE")
 
         # Second access with same sequence should use cache
-        p2 = pep._proteoform
+        p2 = pep._proteoforms
         assert p2 is p1
         mock_parse.assert_called_once()
 
         # Changed sequence should trigger new parse
         pep.sequence = "ACDEK"
-        p3 = pep._proteoform
-        assert p3 is mock_proteoform_2
+        p3 = pep._proteoforms
+        assert p3 == [mock_proteoform_2]
         assert mock_parse.call_count == 2
 
 
