@@ -4,6 +4,7 @@ import numpy as np
 import psims
 import pytest
 import yaml
+from depthcharge.constants import PROTON
 from pyteomics.mass import calculate_mass, fast_mass, std_aa_mass
 
 
@@ -408,3 +409,110 @@ def mgf_small_with_scans_unannotated(tmp_path):
     peptides = ["LESLIEK", "PEPTIDEK"]
     mgf_file = tmp_path / "small_with_scans_unannotated.mgf"
     return _create_mgf(peptides, mgf_file, annotate=False, scan_nums=[17, 42])
+
+
+# Cross-linked lysine tokens and their masses, each carrying half the
+# linker mass, as in the default config.
+XL_RESIDUES = {
+    "K[Xlink:DSSO[158]]": 207.096845,
+    "K[Xlink:BuUrBu[196]]": 226.137359,
+}
+
+
+@pytest.fixture
+def mgf_small_xl(tmp_path):
+    """An MGF file with 2 annotated cross-linked pairs."""
+    pairs = [
+        "PEPTK[Xlink:DSSO[158]]DER_LESLK[Xlink:DSSO[158]]EAR",
+        "VTLSK[Xlink:BuUrBu[196]]GAR_ATSPK[Xlink:BuUrBu[196]]AWR",
+    ]
+    mgf_file = tmp_path / "small_xl.mgf"
+    entries = [_create_xl_mgf_entry(pair, i) for i, pair in enumerate(pairs)]
+    with mgf_file.open("w+", encoding="utf-8") as mgf_ref:
+        mgf_ref.write("\n".join(entries))
+    return mgf_file
+
+
+def _create_xl_mgf_entry(pair, title, charge=3):
+    """
+    Create an MGF entry for a cross-linked pair.
+
+    The spectrum holds the b and y fragments of each chain, with the
+    linked lysine weighing its half-linker mass. Fragments that would
+    carry the other chain are left out, as in Prosit-XL predictions
+    with cleaved linker stubs.
+
+    Parameters
+    ----------
+    pair : str
+        Two ProForma chains joined by ``_``, each with one linked
+        lysine from ``XL_RESIDUES``.
+    title : str
+        The spectrum title.
+    charge : int, optional
+        The precursor charge state.
+
+    Returns
+    -------
+    str
+        The entry in MGF format.
+    """
+    # pyteomics needs one letter per residue, so the linked lysine
+    # becomes "X" with the half-linker mass.
+    aa_mass = std_aa_mass.copy()
+    chains = []
+    for chain in pair.split("_"):
+        for token, mass in XL_RESIDUES.items():
+            if token in chain:
+                aa_mass["X"] = mass
+                chain = chain.replace(token, "X")
+        chains.append((chain, dict(aa_mass)))
+
+    neutral_mass = sum(fast_mass(c, aa_mass=m) for c, m in chains)
+    precursor_mz = (neutral_mass + charge * PROTON) / charge
+    mzs = []
+    for chain, chain_aa_mass in chains:
+        for i in range(1, len(chain)):
+            for zstate in range(1, charge):
+                mzs.append(
+                    fast_mass(
+                        chain[:i],
+                        ion_type="b",
+                        charge=zstate,
+                        aa_mass=chain_aa_mass,
+                    )
+                )
+                mzs.append(
+                    fast_mass(
+                        chain[i:],
+                        ion_type="y",
+                        charge=zstate,
+                        aa_mass=chain_aa_mass,
+                    )
+                )
+    frags = "\n".join(f"{mz} 1.0" for mz in sorted(mzs))
+    return "\n".join(
+        [
+            "BEGIN IONS",
+            f"SEQ={pair}",
+            f"TITLE={title}",
+            f"PEPMASS={precursor_mz}",
+            f"CHARGE={charge}+",
+            frags,
+            "END IONS",
+        ]
+    )
+
+
+@pytest.fixture
+def tiny_config_xl(tmp_path):
+    """A config file for a tiny model with the cross-link vocabulary."""
+    cfg_file = _get_config_file(tmp_path, "config_xl.yml")
+    with cfg_file.open(encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    cfg["residues"].update(XL_RESIDUES)
+    # The cross-linked targets are ProForma, not MassIVE-KB notation.
+    cfg["massivekb_tokenizer"] = False
+    with cfg_file.open("w", encoding="utf-8") as f:
+        yaml.dump(cfg, f)
+    return cfg_file

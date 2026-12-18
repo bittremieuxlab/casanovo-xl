@@ -354,3 +354,70 @@ def test_auxilliary_cli(tmp_path, mgf_small, monkeypatch):
 
     res = run("version")
     assert res.output
+
+
+def test_train_and_run_xl(mgf_small_xl, tiny_config_xl, tmp_path):
+    """Train on cross-linked pairs, then sequence them back."""
+    run = functools.partial(
+        CliRunner().invoke, casanovo.main, catch_exceptions=False
+    )
+
+    train_args = [
+        "train",
+        str(mgf_small_xl),
+        "--config",
+        tiny_config_xl,
+        "--output_dir",
+        str(tmp_path),
+        "--output_root",
+        "train",
+    ]
+    result = run(train_args)
+    model_file = tmp_path / "train.epoch=29-step=30.ckpt"
+    assert result.exit_code == 0
+    assert model_file.exists()
+
+    output_filename = tmp_path / "xl.mztab"
+    eval_args = [
+        "sequence",
+        "--model",
+        str(model_file),
+        "--config",
+        tiny_config_xl,
+        "--output_dir",
+        str(tmp_path),
+        "--output_root",
+        "xl",
+        str(mgf_small_xl),
+        "--evaluate",
+    ]
+    result = run(eval_args)
+    assert result.exit_code == 0
+    assert output_filename.is_file()
+
+    # The tiny model memorises both pairs, so each comes back whole:
+    # both chains, the link sites and the linker.
+    psms = pyteomics.mztab.MzTab(str(output_filename)).spectrum_match_table
+    assert psms.loc[1, "sequence"] == "PEPTKDER_LESLKEAR"
+    assert psms.loc[2, "sequence"] == "VTLSKGAR_ATSPKAWR"
+    assert "UNIMOD:1896" in psms.loc[1, "modifications"]
+    assert "UNIMOD:1899" in psms.loc[2, "modifications"]
+
+    validate_args = [
+        "java",
+        "-jar",
+        f"{TEST_DIR}/jmzTabValidator.jar",
+        "--check",
+        f"inFile={output_filename}",
+    ]
+    validate_result = subprocess.run(
+        validate_args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert validate_result.returncode == 0
+    assert not any(
+        line.startswith("[Error-")
+        for line in validate_result.stdout.splitlines()
+    )
