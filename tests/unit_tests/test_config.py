@@ -20,6 +20,13 @@ def test_default(monkeypatch):
     assert config.file == "default"
 
 
+def test_carbamyl_ammonia_loss_mass():
+    """The combined N-terminal token weighs the sum of its two parts."""
+    residues = Config().residues
+    combined = residues["[Carbamyl]-"] + residues["[Ammonia-loss]-"]
+    assert residues["[+25.980265]-"] == pytest.approx(combined, abs=1e-6)
+
+
 def test_override(tmp_path, tiny_config):
     # Test expected config option is missing.
     filename = str(tmp_path / "config_missing.yml")

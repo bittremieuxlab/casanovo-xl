@@ -209,8 +209,10 @@ residues:
   "[Acetyl]-": 42.010565                  # Acetylation
   "[Carbamyl]-": 43.005814                # Carbamylation
   "[Ammonia-loss]-": -17.026549           # Ammonia loss
-  "[+25.980265]-": 25.980265              # Carbamylation and ammonia loss
-  #"[Carbamyl][Ammonia-loss]-": 25.980265  # Carbamylation and ammonia loss
+  # The name keeps an earlier, 0.001 Da too heavy mass: released checkpoints
+  # and depthcharge's MassIVE-KB parser use it. The mass is the true sum.
+  "[+25.980265]-": 25.979265              # Carbamylation and ammonia loss: 43.005814 - 17.026549
+  #"[Carbamyl][Ammonia-loss]-": 25.979265  # Carbamylation and ammonia loss
   # Cross-linked lysines, each carrying half the linker mass. The names
   # are Unimod's (DSSO UNIMOD:1896, DSBU UNIMOD:1899), so they resolve to
   # an accession in the output.
