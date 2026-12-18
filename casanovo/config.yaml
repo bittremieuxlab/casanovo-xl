@@ -96,7 +96,7 @@ val_check_interval: 50_000
 min_peaks: 20
 # Maximum number of the most intense peaks to retain, any remaining peaks are
 # discarded.
-max_peaks: 150
+max_peaks: 300
 # Min peak m/z allowed, peaks with smaller m/z are discarded.
 min_mz: 50.0
 # Max peak m/z allowed, peaks with larger m/z are discarded.
