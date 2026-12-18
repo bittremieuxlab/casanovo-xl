@@ -769,8 +769,8 @@ def test_psm_pair_aa_sequence_keeps_separator():
 def test_psm_pair_modification_positions_span_the_separator():
     pair = _psm("PEK[Xlink:DSSO[158]]R_GK[Xlink:BuUrBu[196]]M[Oxidation]R")
     assert pair.modifications == (
-        "3-Xlink:DSSO[158] (K):UNIMOD:1896; "
-        "7-Xlink:BuUrBu[196] (K):UNIMOD:1899; "
+        "3-Xlink:DSSO[158] (K):UNIMOD:1896,"
+        "7-Xlink:BuUrBu[196] (K):UNIMOD:1899,"
         "8-Oxidation (M):UNIMOD:35"
     )
 
@@ -779,7 +779,7 @@ def test_psm_pair_n_terminal_mod_on_second_chain():
     # Like position 0 for the first chain, the second chain's N-terminus
     # sits just before its first residue: here the separator, position 5.
     pair = _psm("PEK[Xlink:DSSO[158]]R_[Acetyl]-GK[Xlink:DSSO[158]]R")
-    assert pair.modifications.split("; ")[1] == "5-Acetyl (N-term):UNIMOD:1"
+    assert pair.modifications.split(",")[1] == "5-Acetyl (N-term):UNIMOD:1"
 
 
 def test_default_crosslink_tokens_resolve_to_unimod():

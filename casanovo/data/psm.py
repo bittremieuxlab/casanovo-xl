@@ -145,8 +145,9 @@ class PepSpecMatch:
         Returns
         -------
         str
-            A semicolon-delimited list of modifications (e.g.,
-            ``"0-Acetyl (N-term):MOD:00000; 5-[+15.9949]"``).
+            A comma-delimited list of modifications, as mzTab
+            specifies (e.g.,
+            ``"0-Acetyl (N-term):MOD:00000,5-[+15.9949]"``).
             Returns ``"null"`` if the peptide has no modifications.
         """
         aa_seq = self.aa_sequence
@@ -156,4 +157,4 @@ class PepSpecMatch:
                 mod_strings.append(self._get_mod_string(mod, aa_seq, offset))
             offset += len(proteoform.sequence) + 1
 
-        return "; ".join(mod_strings) if mod_strings else "null"
+        return ",".join(mod_strings) if mod_strings else "null"

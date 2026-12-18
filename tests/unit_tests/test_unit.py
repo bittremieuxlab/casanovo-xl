@@ -2394,7 +2394,7 @@ def test_parse_sequence():
     assert match.aa_sequence == "ACDMKC"
     assert (
         match.modifications
-        == "4-Oxidation (M):UNIMOD:35; 6-Carbamidomethyl (C):UNIMOD:4"
+        == "4-Oxidation (M):UNIMOD:35,6-Carbamidomethyl (C):UNIMOD:4"
     )
 
     # N-terminal mod
@@ -2408,8 +2408,8 @@ def test_parse_sequence():
     )
     assert match.aa_sequence == "ACDMKC"
     assert match.modifications == (
-        "0-Acetyl (N-term):UNIMOD:1; "
-        "4-Oxidation (M):UNIMOD:35; "
+        "0-Acetyl (N-term):UNIMOD:1,"
+        "4-Oxidation (M):UNIMOD:35,"
         "6-Carbamidomethyl (C):UNIMOD:4"
     )
 
