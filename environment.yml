@@ -1,5 +1,14 @@
 # Development environment. Dependencies are declared in pyproject.toml;
 # this file only fixes the Python version and installs the package.
+#
+# The integration tests validate their mzTab output with the bundled
+# jmzTabValidator.jar, so they need a Java runtime on the PATH:
+#
+#   sudo apt install openjdk-21-jre-headless
+#
+# Install it system-wide, never into this environment: conda-forge's
+# openjdk is a GraalVM build that pulls in graalpy and replaces CPython,
+# which breaks every installed package.
 name: casanovo_xl_env
 channels:
   - conda-forge
